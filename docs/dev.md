@@ -1,3 +1,12 @@
+## 2026-12-19 — Share native desktop sessions with an approved tenant
+
+Question → How can collaborators work in the same desktop conversations with separate logins?
+Analysis / Root Cause → The tenant proxy rejected native operations before the desktop routes could evaluate access.
+Solution → Mount the two authenticated desktop endpoints before tenant forwarding. Set `desktopAccess: true` on a specific backend in the private tenant registry. Removing the field revokes access on the next request. Other routes retain their existing policies.
+Files Changed → `scripts/maintenance/patches/native-desktop-collaboration.patch` targets the deployed Hub source at `312113e`, including its tenant proxy. Apply with `git apply` from that source root.
+Validation → The Hub tests cover grants, revocation, malformed grants and unlisted accounts. Verified three native conversation lists, reads, and a same-state pin through the public endpoint.
+Commit Hash → Hub `96262193769fa015b52c37e86ca36e27ca75eade`.
+
 ## 2026-11-03 — Current activity and resilient Orchestra synchronization (T015)
 
 Question → Keep real task progress visible while preserving recorded conclusions, source freshness and the existing task tree.

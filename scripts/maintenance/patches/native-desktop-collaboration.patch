@@ -1,0 +1,138 @@
+diff --git a/hub/src/utils/tenantApiProxy.ts b/hub/src/utils/tenantApiProxy.ts
+index 523b69f..31bb6c2 100644
+--- a/hub/src/utils/tenantApiProxy.ts
++++ b/hub/src/utils/tenantApiProxy.ts
+@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs
+ import { join } from 'node:path'
+ import { compressSseResponse } from '../web/sseCompression'
+ 
+-export type Backend = { namespace: string; baseUrl: string; accessToken: string; ownerVisible?: boolean }
++export type Backend = { namespace: string; baseUrl: string; accessToken: string; ownerVisible?: boolean; desktopAccess?: boolean }
+ const authenticated = new Map<string, { jwt: string; expires: number }>()
+ 
+ function loadBackends(dataDir: string): Backend[] {
+@@ -31,13 +31,24 @@ function loadBackends(dataDir: string): Backend[] {
+             }
+             if (typeof entry.accessToken !== 'string' || entry.accessToken.length < 32 || !entry.accessToken.endsWith(':' + entry.namespace) || /\s/.test(entry.accessToken)) throw Error('Invalid tenant credential')
+             seen.add(entry.namespace)
+-            return { namespace: entry.namespace, baseUrl: url.origin, accessToken: entry.accessToken, ownerVisible: entry.ownerVisible === true }
++            return { namespace: entry.namespace, baseUrl: url.origin, accessToken: entry.accessToken,
++                ownerVisible: entry.ownerVisible === true, desktopAccess: entry.desktopAccess === true }
+         })
+     } finally {
+         closeSync(fd)
+     }
+ }
+ 
++export function hasDesktopAccess(namespace: string, dataDir?: string): boolean {
++    if (namespace === 'default') return true
++    if (!dataDir) return false
++    try {
++        return loadBackends(dataDir).some(b => b.namespace === namespace && b.desktopAccess === true)
++    } catch {
++        return false
++    }
++}
++
+ const corePaths = /^\/api\/(?:sessions|machines|events|visibility|usage|storage|push|devices)(?:\/|$)/
+ const unavailable = () => Response.json({ error: 'Isolated execution service is temporarily unavailable' }, { status: 503 })
+ 
+diff --git a/hub/src/web/routes/nativeDesktop.test.ts b/hub/src/web/routes/nativeDesktop.test.ts
+index 9613423..2492f90 100644
+--- a/hub/src/web/routes/nativeDesktop.test.ts
++++ b/hub/src/web/routes/nativeDesktop.test.ts
+@@ -1,5 +1,8 @@
+ import { describe, expect, it } from 'bun:test'
+ import { Hono } from 'hono'
++import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
+ import { createNativeDesktopRoutes } from './nativeDesktop'
+ import type { WebAppEnv } from '../middleware/auth'
+ 
+@@ -71,7 +74,30 @@ describe('native Desktop failure boundaries', () => {
+         expect((await f.request()).status).toBe(503)
+         expect(f.events[0]).toMatchObject({ kind: 'transport', stage: 'response' })
+     })
+-    it('retains the owner-only boundary and command allowlist', async () => {
++    it('grants and revokes desktop access per backend without sharing the owner identity', async () => {
++        const dataDir = mkdtempSync(join(tmpdir(), 'desktop-share-'))
++        const configure = (desktopAccess?: unknown) => writeFileSync(join(dataDir, 'tenant-backends.json'),
++            JSON.stringify({ version: 1, backends: [{ namespace: 'partner', ownerVisible: true,
++                baseUrl: 'http://127.0.0.1:3026', accessToken: 'x'.repeat(40) + ':partner', desktopAccess }] }), { mode: 0o600 })
++        try {
++            const guest = fixture({ dataDir }, 'partner')
++            configure()
++            expect((await guest.request()).status).toBe(403)
++            configure(true)
++            for (const app of ['codex', 'claude', 'antigravity']) {
++                expect((await guest.request({ app, op: 'send', id: 'test', text: 'hello' })).status).toBe(200)
++            }
++            expect((await guest.request({ app: 'codex', op: 'shell' })).status).toBe(400)
++            expect((await fixture({ dataDir }, 'other').request()).status).toBe(403)
++            configure('true')
++            expect((await guest.request()).status).toBe(403)
++            rmSync(join(dataDir, 'tenant-backends.json'))
++            expect((await guest.request()).status).toBe(403)
++            expect((await fixture({ dataDir }).request()).status).toBe(200)
++            expect(guest.calls()).toBe(3)
++        } finally { rmSync(dataDir, { recursive: true, force: true }) }
++    })
++    it('denies unlisted guests and retains the command allowlist', async () => {
+         const denied = fixture({}, 'guest')
+         expect((await denied.request()).status).toBe(403)
+         expect(denied.calls()).toBe(0)
+diff --git a/hub/src/web/routes/nativeDesktop.ts b/hub/src/web/routes/nativeDesktop.ts
+index fba241f..748b8c5 100644
+--- a/hub/src/web/routes/nativeDesktop.ts
++++ b/hub/src/web/routes/nativeDesktop.ts
+@@ -5,8 +5,10 @@ import { lstat } from 'node:fs/promises'
+ import { createHash, randomUUID } from 'node:crypto'
+ import type { ContentfulStatusCode } from 'hono/utils/http-status'
+ import type { WebAppEnv } from '../middleware/auth'
++import { hasDesktopAccess } from '../../utils/tenantApiProxy'
+ 
+ type Dependencies = {
++    dataDir?: string
+     stat?: (path: string) => Promise<{ isSocket(): boolean; uid: number; mode: number }>
+     connect?: (socket: string, body: string) => Promise<Response>
+     upload?: (socket: string, body: Buffer, filename: string, chunkHeaders?: Record<string, string>) => Promise<Response>
+@@ -32,7 +34,7 @@ export function createNativeDesktopRoutes(dependencies: Dependencies = {}): Hono
+     const report = dependencies.report ?? (event => console.warn(JSON.stringify(event)))
+     const app = new Hono<WebAppEnv>()
+     app.post('/native-desktop/attachments', async (c) => {
+-        if (c.get('namespace') !== 'default') return c.json({ error: 'Desktop access is only available to the hub owner' }, 403)
++        if (!hasDesktopAccess(c.get('namespace'), dependencies.dataDir)) return c.json({ error: 'Desktop access denied' }, 403)
+         c.header('Cache-Control', 'no-store')
+         c.header('X-Desktop-Request-Id', randomUUID())
+         let filename: string
+@@ -83,7 +85,7 @@ export function createNativeDesktopRoutes(dependencies: Dependencies = {}): Hono
+         }
+     })
+     app.post('/native-desktop/command', async (c) => {
+-        if (c.get('namespace') !== 'default') return c.json({ error: 'Desktop access is only available to the hub owner' }, 403)
++        if (!hasDesktopAccess(c.get('namespace'), dependencies.dataDir)) return c.json({ error: 'Desktop access denied' }, 403)
+         c.header('Cache-Control', 'no-store')
+         if (Number(c.req.header('content-length') ?? 0) > 8388608) return c.json({ error: 'Request too large' }, 413)
+         const requestId = randomUUID(), start = performance.now()
+diff --git a/hub/src/web/server.ts b/hub/src/web/server.ts
+index f789e58..2320c30 100644
+--- a/hub/src/web/server.ts
++++ b/hub/src/web/server.ts
+@@ -284,6 +284,8 @@ function createWebApp(options: {
+     app.route('/api', createBindRoutes(options.jwtSecret, options.store))
+ 
+     app.use('/api/*', createAuthMiddleware(options.jwtSecret))
++    // Shared desktop operations run on the owner's bridge, with their own access check.
++    app.route('/api', createNativeDesktopRoutes({ dataDir: configuration.dataDir }))
+     app.use('/api/*', async (c, next) => {
+         const proxied = await proxyTenantApi(c.req.raw, c.get('namespace'), configuration.dataDir, async () => {
+             await next()
+@@ -292,7 +294,6 @@ function createWebApp(options: {
+         if (proxied) { c.res = tenantApiResponse(proxied, c.req.header("Accept-Encoding")); return c.res }
+         return next()
+     })
+-    app.route('/api', createNativeDesktopRoutes())
+     app.route('/api', createOrchestraRoutes())
+     app.route('/api', createEventsRoutes(options.getSseManager, options.getSyncEngine, options.getVisibilityTracker))
+     app.route('/api', createSessionsRoutes(options.getSyncEngine))
